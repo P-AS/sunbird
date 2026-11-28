@@ -268,7 +268,9 @@ pub fn prepare(home: &Path) -> Result<(), Error> {
    feature("gpui_font", || gpui_font::install(&image, &ix));
    feature("mana_theme", || mana_theme::install(&image, &ix));
    feature("gpui_theme", || gpui_theme::install(&image, &ix));
-   feature("os_redraw", || <os::Os as os::DesktopOs>::install(&image));
+   feature("os_redraw", || {
+      <os::Os as os::DesktopOs>::install(&image, &ix);
+   });
    #[cfg(target_os = "linux")]
    feature("shortcuts", shortcuts::linux::install);
    let walked = located::get("registry::gateway", || {

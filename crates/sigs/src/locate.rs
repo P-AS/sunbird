@@ -734,6 +734,94 @@ pub(crate) fn arm64_b(site: usize, target: usize) -> Found<u32> {
    Ok(B | offset)
 }
 
+/// [`crate::desktop::linux_primary_display`] for Linux arm64, read through
+/// the typed index.
+///
+/// `primary_display(&self) -> Option<Rc<dyn PlatformDisplay>>` borrows the
+/// platform's `RefCell` and matches its client: `ldr f, [x0, #borrow]; mov x,
+/// #i64::MAX; cmp; b.hs; ldr k, [x0, #client]; add f, f, #1; str f, [x0,
+/// #borrow]; cmp k, #2; b.ne`. It returns in registers, never touching `x8`,
+/// and sits in the `Platform` vtable right after `displays`.
+pub fn linux_primary_display(ix: &Index<'_>) -> Found<crate::desktop::LinuxPrimaryDisplay> {
+   const HEAD: usize = 16;
+   let this = ix.isa.arg(0).ok_or("no first argument register")?;
+   let slot = ix.isa.slot().ok_or("no return slot register")?;
+   let found = ix
+      .heads(HEAD, |head| borrows_and_matches(head, this, slot))
+      .iter()
+      .filter_map(|func| {
+         let code_at = |at: usize| {
+            ix.image
+               .read_usize(at)
+               .filter(|&func| ix.image.is_code(func))
+         };
+         let slots = ix
+            .image
+            .pointers_to(func.start)
+            .into_iter()
+            .filter(|&at| at >= 8 && code_at(at - 8).is_some() && code_at(at + 8).is_some())
+            .collect::<Vec<_>>();
+         let [at] = slots[..] else {
+            return None;
+         };
+         Some(crate::desktop::LinuxPrimaryDisplay {
+            primary_display: func.start,
+            displays:        code_at(at - 8)?,
+         })
+      })
+      .collect::<Vec<_>>();
+   crate::one("Linux primary_display", &found)
+}
+
+/// Whether `head` borrows a `RefCell` at `this` and compares the word after
+/// the flag with 2, without reading a return slot.
+fn borrows_and_matches(head: &[Step], this: Reg, slot: Reg) -> bool {
+   if head
+      .iter()
+      .any(|step| matches!(step.op, Op::Move { src, .. } if src == slot))
+   {
+      return false;
+   }
+   head.iter().enumerate().any(|(at, step)| {
+      let Op::Load {
+         reg: flag,
+         base,
+         offset: borrow,
+         size: 8,
+      } = step.op
+      else {
+         return false;
+      };
+      let rest = &head[at + 1..];
+      let checked = rest.iter().take(2).any(|next| {
+         matches!(next.op, Op::Imm { value, .. } if value == i64::MAX.cast_unsigned())
+      });
+      let increments = rest.iter().any(|next| {
+         matches!(next.op, Op::Offset { base, offset: 1, .. } if base == flag)
+      });
+      let stores = rest.iter().any(|next| {
+         matches!(next.op, Op::Store { base, offset, size: 8, .. } if base == this && offset == borrow)
+      });
+      let client = rest.iter().enumerate().find_map(|(i, next)| {
+         match next.op {
+            Op::Load {
+               reg,
+               base,
+               offset,
+               size: 8,
+            } if base == this && offset == borrow + 8 => Some((i, reg)),
+            _ => None,
+         }
+      });
+      let compares = client.is_some_and(|(i, kind)| {
+         rest[i + 1..]
+            .iter()
+            .any(|next| matches!(next.op, Op::Cmp { reg, value: 2 } if reg == kind))
+      });
+      base == this && checked && increments && stores && compares
+   })
+}
+
 /// `libdiscord_media::fetch`, the function that enters its tracing span.
 pub fn media_fetch<'ix>(ix: &'ix Index<'ix>) -> Found<Func<'ix>> {
    ix.tracing("libdiscord_media::fetch")

@@ -8,7 +8,7 @@ use phoenix_hook::image::Image;
 pub trait DesktopOs {
    /// Hooks what [`Self::force_redraw`] needs, from `prepare` before
    /// Discord's own code runs.
-   fn install(image: &Image<'static>);
+   fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>);
 
    /// Makes every visible GPUI window in this process render a frame soon,
    /// from any thread. `validation_offset` is where GPUI's Windows window
@@ -69,7 +69,7 @@ mod windows {
    pub struct Windows;
 
    impl DesktopOs for Windows {
-      fn install(_image: &Image<'static>) {}
+      fn install(_image: &Image<'static>, _ix: &crate::located::LazyIndex<'_>) {}
 
       fn force_redraw(validation_offset: usize) {
          let target = (std::process::id(), validation_offset);
@@ -378,15 +378,32 @@ mod linux {
       Some((first.ptr, first.vtable))
    }
 
-   fn install_primary_display(image: &Image<'static>) {
-      let found = match crate::located::get("desktop::linux_primary_display", || {
-         desktop::linux_primary_display(image)
-      }) {
+   fn install_primary_display(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
+      let found = if crate::X86_CODE {
+         crate::located::get("desktop::linux_primary_display", || {
+            desktop::linux_primary_display(image)
+         })
+      } else {
+         crate::located::get("locate::linux_primary_display", || {
+            phoenix_sigs::locate::linux_primary_display(ix)
+         })
+      };
+      let found = match found {
          Ok(found) => found,
          Err(err) => {
             log::warn!("desktop overlay: {err}");
             return;
          },
+      };
+      // `displays` returns through `x8` on arm64.
+      let displays = if crate::X86_CODE {
+         Some(found.displays)
+      } else {
+         phoenix_hook::image::sret_caller(found.displays)
+      };
+      let Some(displays) = displays else {
+         log::warn!("desktop overlay: no memory for a displays thunk");
+         return;
       };
       // SAFETY: from `prepare`, before Discord's threads run.
       let trampoline = match unsafe {
@@ -405,7 +422,7 @@ mod linux {
       let _ = PRIMARY_DISPLAY.set(unsafe {
          PrimaryDisplay {
             orig:     std::mem::transmute::<usize, PrimaryDisplayFn>(trampoline),
-            displays: std::mem::transmute::<usize, DisplaysFn>(found.displays),
+            displays: std::mem::transmute::<usize, DisplaysFn>(displays),
          }
       });
       log::info!(
@@ -417,9 +434,9 @@ mod linux {
    pub struct Linux;
 
    impl DesktopOs for Linux {
-      fn install(image: &Image<'static>) {
+      fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
          skip_va_scaler(image);
-         install_primary_display(image);
+         install_primary_display(image, ix);
          let found =
             match crate::located::get("desktop::wayland_frame", || desktop::wayland_frame(image)) {
                Ok(found) => found,
