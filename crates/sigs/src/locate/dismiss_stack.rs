@@ -47,9 +47,10 @@ const CALL: usize = 0x28;
 /// `register` hands the config to the function that reads [`STACKS`] (itself
 /// on Windows, through a callee on Linux).
 pub fn dismiss_stack(ix: &Index<'_>) -> Found<DismissStack> {
+   // `build` returns through its config, in `x8` on arm64.
    let (name_arg, kind_arg) = (
-      ix.isa.arg(1).ok_or("no name argument register")?,
-      ix.isa.arg(3).ok_or("no kind argument register")?,
+      ix.isa.slot_arg(0).ok_or("no name argument register")?,
+      ix.isa.slot_arg(2).ok_or("no kind argument register")?,
    );
    let registrars = ix.literal(STACKS);
    let mut found = Vec::new();
@@ -117,17 +118,39 @@ fn reaches(ix: &Index<'_>, func: usize, targets: &Funcs<'_>, depth: usize) -> bo
 /// It is the one stored through the config pointer (the label's formatting
 /// loads another), tracked from the first argument through moves.
 fn on_dismiss_vtable(ix: &Index<'_>, build: usize) -> Option<usize> {
-   let steps = ix.function(build)?.steps();
-   let mut config = 1u32 << ix.isa.arg(0)?;
+   let build = ix.function(build)?;
+   // arm64 ELF builds move the config aside in an outlined stub.
+   let steps = if ix.image.function_starts.is_none() {
+      build.flat_steps()
+   } else {
+      build.steps()
+   };
+   let mut config = 1u32 << ix.isa.slot()?;
    let mut vtables = Vec::new();
    for (at, step) in steps.iter().enumerate() {
       match step.op {
          Op::Move { dst, src } if config & (1 << src) != 0 => config |= 1 << dst,
          Op::Addr { reg, target } => {
-            let stored = steps[at + 1..].iter().take(2).any(|next| {
-               matches!(next.op, Op::Store { value: Value::Reg(value), base, size: 8, .. }
-                  if value == reg && config & (1 << base) != 0)
-            });
+            // Up to where `reg` is next written, which on arm64 skips the
+            // `adrp` half of an `adrp; add` pair.
+            let stored = steps[at + 1..].iter().take(2).find_map(|next| {
+               let stores = match next.op {
+                  Op::Store {
+                     value: Value::Reg(value),
+                     base,
+                     size: 8,
+                     ..
+                  } => value == reg && config & (1 << base) != 0,
+                  Op::StorePair {
+                     values,
+                     base,
+                     size: 8,
+                     ..
+                  } => values.contains(&reg) && config & (1 << base) != 0,
+                  _ => false,
+               };
+               (stores || next.writes & (1 << reg) != 0).then_some(stores)
+            }) == Some(true);
             if stored && is_vtable(ix, target) {
                vtables.push(target);
             }
