@@ -9,6 +9,7 @@ use phoenix_hook::{
    arm64::{
       self,
       Insn,
+      Reg,
       decode_at,
    },
    image::{
@@ -733,6 +734,15 @@ fn step(regs: &mut Regs, insn: Insn) {
       },
       _ => {},
    }
+}
+
+/// Whether `insn` changes what `reg` holds, calls clobbering the
+/// caller-saved registers, as [`step`] tracks it.
+fn overwrites(insn: Insn, reg: Reg) -> bool {
+   let mark = |at: usize| Some(Held::SelfAt((at + 1) << 32));
+   let mut regs: Regs = std::array::from_fn(mark);
+   step(&mut regs, insn);
+   regs[usize::from(reg)] != mark(usize::from(reg))
 }
 
 /// Every call in `body` with the registers that reach it on every path, from
@@ -2602,11 +2612,17 @@ pub struct MemberRow {
 pub fn member_row(image: &Image<'_>) -> Found<MemberRow> {
    let anchors = image.find_bytes(b"member-{}-{}");
    let func = one("member row", &loaders(image, &anchors))?;
-   let (_, code) = arm64::function(image, func).ok_or("member row unreadable")?;
+   let (_, raw) = arm64::function(image, func).ok_or("member row unreadable")?;
+   // ELF builds move the env setup into outlined stubs.
+   let code = if image.function_starts.is_none() {
+      flattened_at(image, func)
+   } else {
+      raw.clone()
+   };
 
    let template = refs_to(image, &anchors)
       .into_iter()
-      .find_map(|(site, _)| code.iter().position(|&(pc, _)| pc == site))
+      .find_map(|(site, _)| flattened_site(image, &raw, &code, site))
       .ok_or("member row template load not found")?;
    let id_slot = code[template.saturating_sub(8)..template]
       .iter()
@@ -2644,7 +2660,19 @@ pub fn member_row(image: &Image<'_>) -> Found<MemberRow> {
                rn: 31,
                imm: env_base,
             } => {
-               let Some(Insn::Bl { target: closure }) = window.get(i + 1).map(|&(_, x)| x) else {
+               // An outlined stub's moves can sit before the call on ELF
+               // builds, as long as none of them writes `x1`.
+               let mut closure = None;
+               for &(_, next) in window[i + 1..].iter().take(4) {
+                  if let Insn::Bl { target } = next {
+                     closure = Some(target);
+                     break;
+                  }
+                  if overwrites(next, 1) {
+                     break;
+                  }
+               }
+               let Some(closure) = closure else {
                   continue;
                };
                for &field in &stored_at {
@@ -2679,6 +2707,25 @@ pub fn member_row(image: &Image<'_>) -> Found<MemberRow> {
    })
 }
 
+/// Where `site` sits in `code`, [`flattened_at`]'s reading of `raw`. A load
+/// inside a stub sits at the stub's call, as many instructions in as it is
+/// into the stub.
+fn flattened_site(
+   image: &Image<'_>,
+   raw: &[(usize, Insn)],
+   code: &[(usize, Insn)],
+   site: usize,
+) -> Option<usize> {
+   code.iter().position(|&(pc, _)| pc == site).or_else(|| {
+      let (stub, _) = image.function_bounds(site)?;
+      let (call, _) = raw.iter().find(
+         |&&(_, insn)| matches!(insn, Insn::Bl { target } | Insn::B { target } if target == stub),
+      )?;
+      let first = code.iter().position(|&(pc, _)| pc == *call)?;
+      Some(first + (site - stub) / 4).filter(|&at| code.get(at).is_some_and(|&(pc, _)| pc == *call))
+   })
+}
+
 /// Whether `closure` is a non-tiny function taking `(sret: x8, row: x0, env: x1)`
 /// that dereferences `*(env + env_off)` to read a `u64` user id.
 fn closure_reads_env_user(image: &Image<'_>, closure: usize, env_off: usize) -> bool {
@@ -2694,24 +2741,33 @@ fn closure_reads_env_user(image: &Image<'_>, closure: usize, env_off: usize) -> 
    )) else {
       return false;
    };
-   flat.windows(2).any(|pair| {
-      matches!(
-         (pair[0].1, pair[1].1),
-         (
-            Insn::Load {
-               rt: ptr_reg,
-               rn,
-               offset,
-               size: 8,
-            },
+   // The deref can come a few instructions after the load on ELF builds.
+   flat.iter().enumerate().any(|(at, &(_, insn))| {
+      let Insn::Load {
+         rt: ptr_reg,
+         rn,
+         offset,
+         size: 8,
+      } = insn
+      else {
+         return false;
+      };
+      if rn != env_reg || offset != env_off {
+         return false;
+      }
+      for &(_, next) in flat[at + 1..].iter().take(4) {
+         match next {
             Insn::Load {
                rn: deref,
                offset: 0,
                size: 8,
                ..
-            },
-         ) if rn == env_reg && offset == env_off && deref == ptr_reg
-      )
+            } if deref == ptr_reg => return true,
+            _ if overwrites(next, ptr_reg) => return false,
+            _ => {},
+         }
+      }
+      false
    })
 }
 
